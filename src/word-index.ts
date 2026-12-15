@@ -1,28 +1,59 @@
 /**
- * @file Fast word-based inverted index for candidate selection
- * Implements random word sampling for sub-second similarity search
+ * @file Word-based inverted index for candidate selection
+ * Finds the notes most likely to be related to a query note by the words they
+ * share, weighting rare words above common ones.
  */
 
-import { TFile } from 'obsidian';
 import { tokenize } from './core';
 import { logIfDebugModeEnabled } from './logging';
 import { WORD_INDEX } from './constants';
 
 /**
- * Fast word-based inverted index for candidate selection
- * Uses random word sampling to quickly find potential similar documents
+ * One word and the notes that contain it. Each note holds references to its
+ * postings, so the word string and the note list are stored once.
+ */
+interface Posting {
+  word: string;
+  /** Ids of the notes containing the word, in no particular order */
+  docs: number[];
+}
+
+interface IndexedDocument {
+  id: number;
+  postings: Posting[];
+}
+
+export interface WordIndexStats {
+  totalDocuments: number;
+  totalUniqueWords: number;
+  totalWordOccurrences: number;
+  averageWordsPerDocument: number;
+  averageDocumentsPerWord: number;
+}
+
+/**
+ * Word-based inverted index for candidate selection.
+ *
+ * Every meaningful word of every note is indexed. How common a word is gets
+ * decided when a query runs, from the index as it stands, never when a note is
+ * added: a decision made at insertion time depends on the order notes happen to
+ * be indexed in, and it kept most of a large vault's vocabulary out of the
+ * index.
  */
 export class WordBasedCandidateSelector {
-  // Global word index: word -> Set of document paths containing that word
-  private wordIndex = new Map<string, Set<string>>();
-  
-  // Document word cache: document path -> Set of words in that document
-  private documentWords = new Map<string, Set<string>>();
-  
-  // Statistics
-  private totalDocuments = 0;
+  // word -> posting
+  private postings = new Map<string, Posting>();
+
+  // note path -> its id and the postings of its words
+  private documents = new Map<string, IndexedDocument>();
+
+  // note id -> path; a removed note leaves a hole that the next note reuses
+  private docPaths: Array<string | undefined> = [];
+  private freeIds: number[] = [];
+
+  // Number of (note, word) pairs in the index
   private totalWords = 0;
-  
+
   /**
    * Add a document to the word index
    * @param docPath Document path
@@ -31,106 +62,114 @@ export class WordBasedCandidateSelector {
   addDocument(docPath: string, text: string): void {
     // Remove existing document if it was already indexed
     this.removeDocument(docPath);
-    
-    // Extract and normalize words
-    const processed = tokenize(text);
-    const words = this.extractMeaningfulWords(processed);
-    
-    // Store document words
-    this.documentWords.set(docPath, words);
-    
-    // Add to inverted index
+
+    const words = this.extractMeaningfulWords(tokenize(text));
+    const id = this.freeIds.pop() ?? this.docPaths.length;
+    this.docPaths[id] = docPath;
+
+    const docPostings: Posting[] = [];
     for (const word of words) {
-      if (!this.wordIndex.has(word)) {
-        this.wordIndex.set(word, new Set());
+      let posting = this.postings.get(word);
+      if (!posting) {
+        posting = { word, docs: [] };
+        this.postings.set(word, posting);
       }
-      this.wordIndex.get(word)!.add(docPath);
+      posting.docs.push(id);
+      docPostings.push(posting);
     }
-    
-    this.totalDocuments++;
-    this.totalWords += words.size;
-    
-    logIfDebugModeEnabled(`Added document ${docPath} with ${words.size} unique words to word index`);
+
+    this.documents.set(docPath, { id, postings: docPostings });
+    this.totalWords += docPostings.length;
+
+    logIfDebugModeEnabled(`Added document ${docPath} with ${docPostings.length} unique words to word index`);
   }
-  
+
   /**
    * Remove a document from the word index
    * @param docPath Document path to remove
    */
   removeDocument(docPath: string): void {
-    const words = this.documentWords.get(docPath);
-    if (!words) return;
-    
-    // Remove from inverted index
-    for (const word of words) {
-      const docsWithWord = this.wordIndex.get(word);
-      if (docsWithWord) {
-        docsWithWord.delete(docPath);
-        // Remove word entry if no documents contain it
-        if (docsWithWord.size === 0) {
-          this.wordIndex.delete(word);
-        }
+    const doc = this.documents.get(docPath);
+    if (!doc) return;
+
+    for (const posting of doc.postings) {
+      const docs = posting.docs;
+      const index = docs.indexOf(doc.id);
+      if (index !== -1) {
+        // Order within a posting carries no meaning, so fill the gap with the last id
+        docs[index] = docs[docs.length - 1];
+        docs.pop();
+      }
+      if (docs.length === 0) {
+        this.postings.delete(posting.word);
       }
     }
-    
-    // Remove from document cache
-    this.documentWords.delete(docPath);
-    this.totalDocuments = Math.max(0, this.totalDocuments - 1);
-    
+
+    this.documents.delete(docPath);
+    this.docPaths[doc.id] = undefined;
+    this.freeIds.push(doc.id);
+    this.totalWords -= doc.postings.length;
+
     logIfDebugModeEnabled(`Removed document ${docPath} from word index`);
   }
-  
+
   /**
-   * Get fast candidates using random word sampling
+   * Get the notes most likely to be related to a query note.
+   *
+   * Walks the query note's words from rarest to most common and scores every
+   * note sharing a word by that word's inverse document frequency. Rare words
+   * are the discriminating ones and the cheapest to follow, so they go first;
+   * the walk stops once WORD_INDEX.MAX_POSTINGS_PER_QUERY note references have
+   * been read, which leaves out only the most common words.
+   *
+   * The result depends on the index contents alone: the same note always gets
+   * the same candidates, and a note sharing any word with another note always
+   * gets at least one.
+   *
    * @param queryDocPath Path of query document
    * @param maxCandidates Maximum number of candidates to return
-   * @param numSampleWords Number of random words to sample (default from constants)
-   * @returns Array of candidate document paths
+   * @returns Candidate document paths, best first
    */
-  getFastCandidates(queryDocPath: string, maxCandidates: number = WORD_INDEX.DEFAULT_MAX_CANDIDATES, numSampleWords: number = WORD_INDEX.DEFAULT_SAMPLE_WORDS): string[] {
-    const queryWords = this.documentWords.get(queryDocPath);
-    if (!queryWords || queryWords.size === 0) {
+  getFastCandidates(queryDocPath: string, maxCandidates: number = WORD_INDEX.DEFAULT_MAX_CANDIDATES): string[] {
+    const query = this.documents.get(queryDocPath);
+    if (!query || query.postings.length === 0) {
       logIfDebugModeEnabled(`No words found for query document ${queryDocPath}`);
       return [];
     }
-    
-    const candidates = new Map<string, number>(); // docPath -> score (number of matching words)
-    const wordsArray = Array.from(queryWords);
-    
-    // Sample random words from the query document
-    const sampleWords = this.sampleRandomWords(wordsArray, numSampleWords);
-    
-    if (sampleWords.length === 0) {
-      logIfDebugModeEnabled(`No sample words available for ${queryDocPath}`);
-      return [];
-    }
-    
-    logIfDebugModeEnabled(`Sampling ${sampleWords.length} words for fast candidate selection: ${sampleWords.join(', ')}`);
-    
-    // For each sampled word, find documents containing it
-    for (const word of sampleWords) {
-      const docsWithWord = this.wordIndex.get(word);
-      if (docsWithWord) {
-        for (const docPath of docsWithWord) {
-          if (docPath !== queryDocPath) { // Exclude self
-            const currentScore = candidates.get(docPath) || 0;
-            candidates.set(docPath, currentScore + 1);
-          }
-        }
+
+    // A word only the query note contains leads nowhere
+    const shared = query.postings.filter(posting => posting.docs.length > 1);
+    shared.sort((a, b) => a.docs.length - b.docs.length || compareStrings(a.word, b.word));
+
+    const totalDocuments = this.documents.size;
+    const scores = new Float64Array(this.docPaths.length);
+    const scored: number[] = [];
+    let postingsRead = 0;
+
+    for (const posting of shared) {
+      const docs = posting.docs;
+      if (scored.length > 0 && postingsRead + docs.length > WORD_INDEX.MAX_POSTINGS_PER_QUERY) {
+        // Sorted rarest first, so every remaining word is at least this common
+        break;
+      }
+      postingsRead += docs.length;
+
+      const weight = Math.log(1 + totalDocuments / docs.length);
+      for (const id of docs) {
+        if (id === query.id) continue;
+        if (scores[id] === 0) scored.push(id);
+        scores[id] += weight;
       }
     }
-    
-    // Sort candidates by score (number of matching words) and return top N
-    const sortedCandidates = Array.from(candidates.entries())
-      .sort((a, b) => b[1] - a[1]) // Sort by score descending
-      .slice(0, maxCandidates)
-      .map(([docPath]) => docPath);
-    
-    logIfDebugModeEnabled(`Found ${sortedCandidates.length} fast candidates for ${queryDocPath} using word sampling`);
-    
-    return sortedCandidates;
+
+    const candidates = scored.map(id => ({ path: this.docPaths[id] as string, score: scores[id] }));
+    candidates.sort((a, b) => b.score - a.score || compareStrings(a.path, b.path));
+
+    logIfDebugModeEnabled(`Found ${Math.min(candidates.length, maxCandidates)} candidates for ${queryDocPath} from ${shared.length} shared words`);
+
+    return candidates.slice(0, maxCandidates).map(candidate => candidate.path);
   }
-  
+
   /**
    * Get candidates that share specific words with the query
    * @param queryDocPath Path of query document
@@ -140,152 +179,105 @@ export class WordBasedCandidateSelector {
    */
   getCandidatesForWords(queryDocPath: string, specificWords: string[], maxCandidates: number = 100): string[] {
     const candidates = new Set<string>();
-    
+
     for (const word of specificWords) {
-      const docsWithWord = this.wordIndex.get(word);
-      if (docsWithWord) {
-        for (const docPath of docsWithWord) {
-          if (docPath !== queryDocPath && candidates.size < maxCandidates) {
-            candidates.add(docPath);
-          }
+      for (const docPath of this.getDocumentsContainingWord(word)) {
+        if (docPath !== queryDocPath && candidates.size < maxCandidates) {
+          candidates.add(docPath);
         }
       }
     }
-    
+
     return Array.from(candidates);
   }
-  
+
   /**
    * Get the most common words in the corpus
    * @param limit Number of words to return
    * @returns Array of [word, documentCount] pairs
    */
   getMostCommonWords(limit: number = 50): Array<[string, number]> {
-    const wordCounts = Array.from(this.wordIndex.entries())
-      .map(([word, docs]) => [word, docs.size] as [string, number])
+    return Array.from(this.postings.values())
+      .map((posting): [string, number] => [posting.word, posting.docs.length])
       .sort((a, b) => b[1] - a[1])
       .slice(0, limit);
-    
-    return wordCounts;
   }
-  
+
   /**
-   * Extract meaningful words from processed text
-   * Filters out very common and very rare words
+   * Extract the words worth indexing from tokenized text
    * @param processed Tokenized text
-   * @returns Set of meaningful words
+   * @returns The distinct meaningful words
    */
   private extractMeaningfulWords(processed: string): Set<string> {
-    const words = processed.toLowerCase().split(/\s+/);
     const meaningfulWords = new Set<string>();
-    
-    for (const word of words) {
+
+    for (const word of processed.toLowerCase().split(/\s+/)) {
       // Skip very short words
       if (word.length < 3) continue;
-      
+
       // Skip words that are too long (likely to be noise)
       if (word.length > 20) continue;
-      
+
       // Skip words with too many special characters
       if ((word.match(/[^a-z0-9]/g) || []).length > word.length * 0.3) continue;
-      
-      // Skip purely numeric words unless they're significant
+
+      // Skip short purely numeric words
       if (/^\d+$/.test(word) && word.length < 4) continue;
-      
+
       meaningfulWords.add(word);
     }
-    
-    // For new documents, add all meaningful words first
-    // We'll apply document frequency filtering later when we have more data
-    if (this.totalDocuments < 10) {
-      return meaningfulWords;
-    }
-    
-    // Additional filtering: remove words that appear in too many documents (stop words)
-    const filtered = new Set<string>();
-    for (const word of meaningfulWords) {
-      const docCount = this.wordIndex.get(word)?.size || 0;
-      const documentRatio = this.totalDocuments > 0 ? docCount / this.totalDocuments : 0;
-      
-      // Skip words that appear in more than threshold% of documents (too common)
-      if (documentRatio > WORD_INDEX.DOCUMENT_FREQUENCY_THRESHOLD) continue;
-      
-      // Skip words that appear in only 1 document if we have many documents (too rare)
-      if (this.totalDocuments > 100 && docCount < WORD_INDEX.MIN_DOCUMENT_COUNT_LARGE_CORPUS) continue;
-      
-      filtered.add(word);
-    }
-    
-    // If filtering removed all words, return the original set
-    return filtered.size > 0 ? filtered : meaningfulWords;
+
+    return meaningfulWords;
   }
-  
-  /**
-   * Sample random words from an array
-   * @param words Array of words to sample from
-   * @param numSamples Number of samples to take
-   * @returns Array of sampled words
-   */
-  private sampleRandomWords(words: string[], numSamples: number): string[] {
-    if (words.length <= numSamples) {
-      return [...words]; // Return all words if we have fewer than requested
-    }
-    
-    const sampled: string[] = [];
-    const used = new Set<number>();
-    
-    while (sampled.length < numSamples && used.size < words.length) {
-      const randomIndex = Math.floor(Math.random() * words.length);
-      if (!used.has(randomIndex)) {
-        used.add(randomIndex);
-        sampled.push(words[randomIndex]);
-      }
-    }
-    
-    return sampled;
-  }
-  
+
   /**
    * Clear the entire index
    */
   clear(): void {
-    this.wordIndex.clear();
-    this.documentWords.clear();
-    this.totalDocuments = 0;
+    this.postings.clear();
+    this.documents.clear();
+    this.docPaths = [];
+    this.freeIds = [];
     this.totalWords = 0;
     logIfDebugModeEnabled('Cleared word-based candidate selector');
   }
-  
+
   /**
    * Get statistics about the word index
    */
-  getStats(): any {
+  getStats(): WordIndexStats {
+    const totalDocuments = this.documents.size;
+    const totalUniqueWords = this.postings.size;
     return {
-      totalDocuments: this.totalDocuments,
-      totalUniqueWords: this.wordIndex.size,
+      totalDocuments,
+      totalUniqueWords,
       totalWordOccurrences: this.totalWords,
-      averageWordsPerDocument: this.totalDocuments > 0 ? this.totalWords / this.totalDocuments : 0,
-      averageDocumentsPerWord: this.wordIndex.size > 0 ? 
-        Array.from(this.wordIndex.values()).reduce((sum, docs) => sum + docs.size, 0) / this.wordIndex.size : 0
+      averageWordsPerDocument: totalDocuments > 0 ? this.totalWords / totalDocuments : 0,
+      averageDocumentsPerWord: totalUniqueWords > 0 ? this.totalWords / totalUniqueWords : 0
     };
   }
-  
+
   /**
    * Check if a document is indexed
    * @param docPath Document path
    * @returns True if document is in the index
    */
   isDocumentIndexed(docPath: string): boolean {
-    return this.documentWords.has(docPath);
+    return this.documents.has(docPath);
   }
-  
+
   /**
    * Get all documents that contain a specific word
    * @param word Word to search for
    * @returns Array of document paths containing the word
    */
   getDocumentsContainingWord(word: string): string[] {
-    const docs = this.wordIndex.get(word.toLowerCase());
-    return docs ? Array.from(docs) : [];
+    const posting = this.postings.get(word.toLowerCase());
+    return posting ? posting.docs.map(id => this.docPaths[id] as string) : [];
   }
+}
+
+/** Orders strings by code unit, the same on every platform and locale */
+function compareStrings(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
 }

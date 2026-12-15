@@ -667,9 +667,10 @@ describe('MultiResolutionBloomFilterProvider', () => {
     it('should find semantically related candidates', async () => {
       const candidates = await provider.getSmartCandidates('ai_doc', 5);
       
-      // ai_doc contains "machine learning deep learning algorithms"
-      // Should find ml_doc (has "machine learning") and cv_doc (has "deep learning")
-      expect(candidates.length).toBeGreaterThan(0);
+      // ai_doc contains "machine learning deep learning algorithms", so it shares
+      // words with ml_doc, cv_doc and nlp_doc, and none with db_doc
+      expect([...candidates].sort()).toEqual(['cv_doc', 'ml_doc', 'nlp_doc']);
+      expect(await provider.getSmartCandidates('ai_doc', 5)).toEqual(candidates);
       
       // Verify candidates are valid
       candidates.forEach(candidate => {

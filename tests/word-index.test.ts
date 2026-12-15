@@ -58,48 +58,142 @@ describe('WordBasedCandidateSelector', () => {
       selector.addDocument('doc6', 'web development frontend backend programming');
     });
 
-    it('should find candidates using random word sampling', () => {
-      const candidates = selector.getFastCandidates('doc1', 5, 3);
-      
-      expect(Array.isArray(candidates)).toBe(true);
-      expect(candidates.length).toBeLessThanOrEqual(5);
-      
-      // Should not include the query document itself
-      expect(candidates).not.toContain('doc1');
-      
-      // All candidates should be valid document IDs
-      candidates.forEach(candidate => {
-        expect(typeof candidate).toBe('string');
-        expect(selector.isDocumentIndexed(candidate)).toBe(true);
-      });
+    it('should rank every note that shares a word, best match first', () => {
+      // doc1 shares "machine", "learning" and "deep" with doc2, "deep" and
+      // "learning" with doc4, and only "algorithms" with doc3 and doc5.
+      // doc6 shares nothing with it.
+      const candidates = selector.getFastCandidates('doc1', 10);
+
+      expect(candidates).toEqual(['doc2', 'doc4', 'doc3', 'doc5']);
+    });
+
+    it('should return the same candidates on every call', () => {
+      const first = selector.getFastCandidates('doc1', 10);
+
+      for (let i = 0; i < 25; i++) {
+        expect(selector.getFastCandidates('doc1', 10)).toEqual(first);
+      }
     });
 
     it('should return empty array for non-existent document', () => {
-      const candidates = selector.getFastCandidates('nonexistent', 5, 3);
+      const candidates = selector.getFastCandidates('nonexistent', 5);
       expect(candidates).toEqual([]);
     });
 
-    it('should respect maxCandidates limit', () => {
-      const candidates = selector.getFastCandidates('doc1', 2, 3);
-      expect(candidates.length).toBeLessThanOrEqual(2);
+    it('should return empty array when no other note shares a word', () => {
+      expect(selector.getFastCandidates('doc6', 5)).toEqual([]);
     });
 
-    it('should find relevant candidates based on shared words', () => {
-      // Doc1 has "machine learning deep learning algorithms"
-      // Doc2 has "machine learning neural networks deep learning"
-      // They share "machine", "learning", "deep"
-      const candidates = selector.getFastCandidates('doc1', 10, 4);
-      
-      // Should find doc2 as it shares multiple words
-      expect(candidates.length).toBeGreaterThan(0);
+    it('should keep the best matches when maxCandidates cuts the list', () => {
+      expect(selector.getFastCandidates('doc1', 2)).toEqual(['doc2', 'doc4']);
+    });
+  });
+
+  describe('Candidate selection in a large vault', () => {
+    // Enough notes that a word's share of the vault is meaningful
+    const addMeetingNotes = (count: number) => {
+      for (let i = 0; i < count; i++) {
+        selector.addDocument(`meeting${i}`, 'weekly meeting agenda budget review');
+      }
+    };
+
+    it('should index words first seen after many notes are indexed', () => {
+      addMeetingNotes(150);
+      selector.addDocument('late1', 'weekly meeting agenda zeolite catalyst');
+      selector.addDocument('late2', 'budget review zeolite catalyst');
+
+      expect(selector.getDocumentsContainingWord('zeolite').sort()).toEqual(['late1', 'late2']);
+      expect(selector.getFastCandidates('late1', 1)).toEqual(['late2']);
     });
 
-    it('should handle different sample word counts', () => {
-      const candidates1 = selector.getFastCandidates('doc1', 10, 1);
-      const candidates2 = selector.getFastCandidates('doc1', 10, 5);
-      
-      expect(Array.isArray(candidates1)).toBe(true);
-      expect(Array.isArray(candidates2)).toBe(true);
+    it('should rank a note sharing a rare word above notes sharing common words', () => {
+      addMeetingNotes(150);
+      selector.addDocument('query', 'weekly meeting agenda budget review zeolite');
+      selector.addDocument('target', 'zeolite');
+
+      // Every meeting note shares five words with the query, the target shares one
+      expect(selector.getFastCandidates('query', 1)).toEqual(['target']);
+    });
+
+    it('should not depend on the order notes were indexed in', () => {
+      const notes: Array<[string, string]> = [
+        ['late1', 'weekly meeting agenda zeolite catalyst'],
+        ['late2', 'budget review zeolite catalyst'],
+        ['late3', 'catalyst review']
+      ];
+
+      addMeetingNotes(150);
+      notes.forEach(([path, text]) => selector.addDocument(path, text));
+      const lateLast = selector.getFastCandidates('late1', 20);
+
+      const reordered = new WordBasedCandidateSelector();
+      notes.forEach(([path, text]) => reordered.addDocument(path, text));
+      for (let i = 0; i < 150; i++) {
+        reordered.addDocument(`meeting${i}`, 'weekly meeting agenda budget review');
+      }
+
+      expect(reordered.getFastCandidates('late1', 20)).toEqual(lateLast);
+    });
+
+    it('should keep a note findable after it is indexed again', () => {
+      addMeetingNotes(150);
+      selector.addDocument('late1', 'weekly meeting agenda zeolite catalyst');
+      selector.addDocument('late2', 'budget review zeolite catalyst');
+
+      // A modified note is indexed again with its new content
+      selector.addDocument('late1', 'weekly meeting agenda zeolite catalyst pellets');
+
+      expect(selector.getFastCandidates('late1', 1)).toEqual(['late2']);
+      expect(selector.getFastCandidates('late2', 1)).toEqual(['late1']);
+    });
+
+    it('should find the notes on the same subject across a vault-sized index', () => {
+      // 1,500 notes on 75 subjects. Each note is 60% everyday words drawn with a
+      // natural-language skew and 40% words specific to its subject.
+      let seed = 42;
+      const random = () => {
+        seed = (seed + 0x6d2b79f5) >>> 0;
+        let t = seed;
+        t = Math.imul(t ^ (t >>> 15), t | 1);
+        t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const makeWord = (prefix: string, index: number) => {
+        let letters = '';
+        for (let n = index, i = 0; i < 4; i++, n = Math.floor(n / 26)) {
+          letters = String.fromCharCode(97 + (n % 26)) + letters;
+        }
+        return prefix + letters;
+      };
+      const everydayWords = 5000;
+      const everydayWord = () => makeWord('q', Math.floor(Math.pow(everydayWords, random())) - 1);
+
+      const subjects = 75;
+      const subjectOf: number[] = [];
+      for (let note = 0; note < 1500; note++) {
+        const subject = note % subjects;
+        subjectOf.push(subject);
+        const words: string[] = [];
+        for (let i = 0; i < 120; i++) {
+          words.push(random() < 0.4 ? makeWord('x', subject * 40 + Math.floor(random() * 40)) : everydayWord());
+        }
+        selector.addDocument(`note${note}`, words.join(' '));
+      }
+
+      let found = 0;
+      let expected = 0;
+      for (let note = 0; note < 1500; note += 50) {
+        const candidates = new Set(selector.getFastCandidates(`note${note}`, 100));
+        for (let other = 0; other < 1500; other++) {
+          if (other !== note && subjectOf[other] === subjectOf[note]) {
+            expected++;
+            if (candidates.has(`note${other}`)) found++;
+          }
+        }
+      }
+
+      expect(expected).toBeGreaterThan(500);
+      expect(found / expected).toBeGreaterThan(0.95);
     });
   });
 
@@ -289,7 +383,7 @@ describe('WordBasedCandidateSelector', () => {
       
       // Test candidate selection performance
       const searchStart = Date.now();
-      const candidates = selector.getFastCandidates('doc0', 50, 4);
+      const candidates = selector.getFastCandidates('doc0', 50);
       const searchTime = Date.now() - searchStart;
       
       expect(searchTime).toBeLessThan(1000); // Should complete within 1 second
@@ -308,7 +402,7 @@ describe('WordBasedCandidateSelector', () => {
       
       // Perform many searches
       for (let i = 0; i < 10; i++) {
-        selector.getFastCandidates(`doc${i}`, 20, 3);
+        selector.getFastCandidates(`doc${i}`, 20);
       }
       
       const endTime = Date.now();
@@ -331,6 +425,19 @@ describe('WordBasedCandidateSelector', () => {
       expect(stats.totalDocuments).toBe(1);
     });
 
+    it('should not attribute a removed note\'s words to the note indexed after it', () => {
+      selector.addDocument('first', 'alpha beta');
+      selector.addDocument('second', 'alpha gamma');
+
+      selector.removeDocument('first');
+      selector.addDocument('third', 'delta gamma');
+
+      expect(selector.getDocumentsContainingWord('alpha')).toEqual(['second']);
+      expect(selector.getDocumentsContainingWord('beta')).toEqual([]);
+      expect(selector.getFastCandidates('third', 5)).toEqual(['second']);
+      expect(selector.getStats().totalWordOccurrences).toBe(4);
+    });
+
     it('should handle removing non-existent document', () => {
       expect(() => selector.removeDocument('nonexistent')).not.toThrow();
       
@@ -345,21 +452,9 @@ describe('WordBasedCandidateSelector', () => {
       selector.addDocument('doc2', content);
       selector.addDocument('doc3', content);
       
-      const candidates = selector.getFastCandidates('doc1', 10, 2);
-      
-      // Should find the other documents with identical content
-      expect(candidates.length).toBeGreaterThan(0);
-      
-      // Since we're using random sampling, we might not get all documents
-      // but we should get at least one of the other documents
-      const hasDoc2 = candidates.includes('doc2');
-      const hasDoc3 = candidates.includes('doc3');
-      expect(hasDoc2 || hasDoc3).toBe(true);
-      
-      // All returned candidates should be valid
-      candidates.forEach(candidate => {
-        expect(['doc2', 'doc3']).toContain(candidate);
-      });
+      const candidates = selector.getFastCandidates('doc1', 10);
+
+      expect(candidates).toEqual(['doc2', 'doc3']);
     });
 
     it('should handle documents with no meaningful words', () => {

@@ -19,8 +19,7 @@ import {
   TIMING,
   FILE_OPERATIONS,
   CACHE,
-  MEMORY_LIMITS,
-  WORD_INDEX
+  MEMORY_LIMITS
 } from './constants';
 import {
   handleFileError,
@@ -1061,7 +1060,7 @@ export class MultiResolutionBloomFilterProvider implements SimilarityProvider {
 
   /**
    * Get smart candidates for similarity comparison in large vaults
-   * Uses word-based inverted index for ultra-fast candidate selection
+   * Uses the word-based inverted index: notes sharing the query note's rarest words
    * @param queryDocId Query document ID  
    * @param maxCandidates Maximum number of candidates to return
    * @returns Array of candidate document IDs
@@ -1072,18 +1071,10 @@ export class MultiResolutionBloomFilterProvider implements SimilarityProvider {
     // Strategy 1: Word-based candidate selection (fastest)
     if (this.useWordBasedCandidates && this.wordCandidateSelector.isDocumentIndexed(queryDocId)) {
 
-      // Use random word sampling for ultra-fast candidate selection
-      const numSampleWords = Math.min(
-        WORD_INDEX.MAX_SAMPLE_WORDS,
-        Math.max(
-          WORD_INDEX.MIN_SAMPLE_WORDS,
-          Math.floor(Math.sqrt(maxCandidates / 10))
-        )
-      );
+      // 80% of the requested candidates come from the words the notes share
       const wordBasedCandidates = this.wordCandidateSelector.getFastCandidates(
         queryDocId,
-        Math.ceil(maxCandidates * 0.8), // Use 80% of requested candidates from word sampling
-        numSampleWords
+        Math.ceil(maxCandidates * 0.8)
       );
 
       // Add some recency bias (remaining 20%)

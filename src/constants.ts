@@ -153,18 +153,14 @@ export const UI = {
  * Word-based candidate selection constants
  */
 export const WORD_INDEX = {
-  /** Default number of random words to sample for candidate selection */
-  DEFAULT_SAMPLE_WORDS: 4,
-  /** Maximum number of random words to sample */
-  MAX_SAMPLE_WORDS: 8,
-  /** Minimum number of random words to sample */
-  MIN_SAMPLE_WORDS: 2,
-  /** Default maximum candidates from word sampling */
+  /** Default maximum candidates from word-based selection */
   DEFAULT_MAX_CANDIDATES: 100,
-  /** Threshold for document frequency filtering (words appearing in >70% docs are too common) */
-  DOCUMENT_FREQUENCY_THRESHOLD: 0.7,
-  /** Minimum document count for rare word filtering in large corpora */
-  MIN_DOCUMENT_COUNT_LARGE_CORPUS: 2,
+  /**
+   * Work limit for one candidate search: how many note references it may read
+   * from the index. Words are followed rarest first, so the limit leaves out
+   * only the most common words of the query note.
+   */
+  MAX_POSTINGS_PER_QUERY: 100000,
 } as const;
 
 /**
