@@ -7,9 +7,10 @@
  * import ("Failed to resolve entry for package obsidian") unless the module is
  * aliased to a stub. vitest.config.ts points the `obsidian` specifier here.
  *
- * Only `normalizePath` is executed by the code under test; it is implemented to
- * match Obsidian's real behaviour. The classes exist so that value-position
- * imports resolve — the tested modules use them purely as types.
+ * `normalizePath` is implemented to match Obsidian's real behaviour, and
+ * `Plugin.registerEvent` exists so the plugin's event handlers can be
+ * registered against a fake vault. The other classes exist so that
+ * value-position imports and `instanceof` checks resolve.
  */
 
 /**
@@ -40,7 +41,11 @@ export class Vault {}
 export class Workspace {}
 export class WorkspaceLeaf {}
 export class App {}
-export class Plugin {}
+export class Plugin {
+	app: unknown;
+	/** The real method ties a listener's lifetime to the plugin's; nothing to do here */
+	registerEvent(_eventRef: unknown): void {}
+}
 export class PluginSettingTab {}
 export class Setting {}
 export class Notice {}

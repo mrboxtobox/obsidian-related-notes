@@ -29,6 +29,7 @@ export interface SimilarityProvider {
   
   // Document processing
   processDocument(docId: string, text: string): Promise<void>;
+  removeDocument(docId: string): void;
   
   // Similarity computation
   getCandidateFiles(file: TFile): Promise<TFile[]>;

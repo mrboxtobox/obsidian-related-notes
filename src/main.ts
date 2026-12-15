@@ -631,17 +631,22 @@ export default class RelatedNotesPlugin extends Plugin {
     this.registerEvent(
       this.app.vault.on('delete', (file) => {
         if (file instanceof TFile && this.isMarkdownFile(file)) {
-          // Remove from word index for fast candidate selection
-          if (this.similarityProvider instanceof MultiResolutionBloomFilterProvider) {
-            const provider = this.similarityProvider as any;
-            if (provider.wordCandidateSelector && provider.useWordBasedCandidates) {
-              provider.wordCandidateSelector.removeDocument(file.path);
-            }
-            // Mark as dirty to trigger cache save
-            provider.cacheDirty = true;
-          }
+          this.similarityProvider?.removeDocument(file.path);
           // Update status bar to reflect new file count
           setTimeout(() => this.updateFileCountStatus(), 100);
+        }
+      })
+    );
+
+    this.registerEvent(
+      this.app.vault.on('rename', (file, oldPath) => {
+        if (!(file instanceof TFile)) return;
+
+        // The index is keyed by path and the note's name is part of what is
+        // indexed, so the old entry goes and the note is indexed again
+        this.similarityProvider?.removeDocument(oldPath);
+        if (this.isMarkdownFile(file)) {
+          this.updateIndexForFile(file);
         }
       })
     );
