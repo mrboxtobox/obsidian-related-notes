@@ -397,7 +397,18 @@ export class MultiResolutionBloomFilterProvider implements SimilarityProvider {
   private maxWordFrequencyEntries = 50000; // Limit word frequency tracking to prevent memory leaks
 
   // In-memory similarity cache with TTL
-  private similarityCache = new Map<string, { similarity: number; timestamp: number }>();
+  private similarityCache = new Map<string, {
+    similarity: number;
+    timestamp: number;
+    // The filters the score was computed from. A note that is indexed again gets
+    // a new filter, so an entry is only good while both are still the current ones.
+    filters: [SingleBloomFilter, SingleBloomFilter];
+  }>();
+
+  // The latest indexing run of each note still in progress. A run only stores
+  // its result if it is still the one recorded here, so a note removed or
+  // indexed again while a run is under way cannot be overwritten by that run.
+  private readonly indexingRuns = new Map<string, symbol>();
   private lastCacheCleanup = Date.now();
 
   constructor(vault: any, config: any = {}) {
@@ -874,7 +885,26 @@ export class MultiResolutionBloomFilterProvider implements SimilarityProvider {
       return;
     }
 
-    this.cacheDirty = true;
+    const run = Symbol(docId);
+    this.indexingRuns.set(docId, run);
+
+    try {
+      await this.indexDocument(docId, text, run);
+    } finally {
+      if (this.indexingRuns.get(docId) === run) {
+        this.indexingRuns.delete(docId);
+      }
+    }
+  }
+
+  /**
+   * Build the filter for a document and store it, unless the document was
+   * removed or indexed again while this run was yielding to the UI
+   * @param docId Document identifier
+   * @param text Document text
+   * @param run The run started by processDocument for this call
+   */
+  private async indexDocument(docId: string, text: string, run: symbol): Promise<void> {
     const startTime = performance.now();
 
     // Yield whenever this document's work has held the main thread for a frame.
@@ -935,12 +965,19 @@ export class MultiResolutionBloomFilterProvider implements SimilarityProvider {
       await slicer.tick();
     }
 
-    // Store the filter
-    this.bloomFilters.set(docId, filter);
+    await slicer.tick();
 
-    // Also add to word-based candidate selector for fast candidate selection
+    // Every yield above gave the vault a chance to change under this run
+    if (this.indexingRuns.get(docId) !== run) {
+      logIfDebugModeEnabled(`Discarding index run for ${docId}: removed or indexed again meanwhile`);
+      return;
+    }
+
+    // Store the filter and the words together, with no yield in between
+    this.bloomFilters.set(docId, filter);
+    this.cacheDirty = true;
+
     if (this.useWordBasedCandidates) {
-      await slicer.tick();
       this.wordCandidateSelector.addDocument(docId, limitedText);
     }
 
@@ -950,6 +987,24 @@ export class MultiResolutionBloomFilterProvider implements SimilarityProvider {
 
     if (isDebugMode()) {
       logIfDebugModeEnabled(`Processed document ${docId} in ${(endTime - startTime).toFixed(2)}ms`);
+    }
+  }
+
+  /**
+   * Remove a document from the index, for a note that was deleted or renamed
+   * @param docId Document identifier
+   */
+  removeDocument(docId: string): void {
+    // Stop a run in progress from putting the document back
+    this.indexingRuns.delete(docId);
+
+    const wasIndexed = this.bloomFilters.delete(docId);
+    this.documentNgrams.delete(docId);
+    this.wordCandidateSelector.removeDocument(docId);
+
+    if (wasIndexed) {
+      this.cacheDirty = true;
+      logIfDebugModeEnabled(`Removed document ${docId} from index`);
     }
   }
 
@@ -1017,14 +1072,6 @@ export class MultiResolutionBloomFilterProvider implements SimilarityProvider {
     // Create cache key (normalize order for consistency)
     const cacheKey = docId1 < docId2 ? `${docId1}|${docId2}` : `${docId2}|${docId1}`;
 
-    // Check cache first
-    const cached = this.similarityCache.get(cacheKey);
-    if (cached && (Date.now() - cached.timestamp) < CACHE.SIMILARITY_TTL_MS) {
-      return cached.similarity;
-    }
-
-    const startTime = performance.now();
-
     // Get the filters for both documents
     const filter1 = this.bloomFilters.get(docId1);
     const filter2 = this.bloomFilters.get(docId2);
@@ -1038,13 +1085,28 @@ export class MultiResolutionBloomFilterProvider implements SimilarityProvider {
       return 0;
     }
 
+    // Use the cached score only if it was computed from these same filters
+    const filters: [SingleBloomFilter, SingleBloomFilter] = docId1 < docId2 ? [filter1, filter2] : [filter2, filter1];
+    const cached = this.similarityCache.get(cacheKey);
+    if (
+      cached &&
+      cached.filters[0] === filters[0] &&
+      cached.filters[1] === filters[1] &&
+      (Date.now() - cached.timestamp) < CACHE.SIMILARITY_TTL_MS
+    ) {
+      return cached.similarity;
+    }
+
+    const startTime = performance.now();
+
     // Calculate the multi-resolution similarity
     const similarity = filter1.similarity(filter2);
 
     // Cache the result
     this.similarityCache.set(cacheKey, {
       similarity,
-      timestamp: Date.now()
+      timestamp: Date.now(),
+      filters
     });
 
     // Clean up cache periodically
